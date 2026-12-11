@@ -1483,6 +1483,15 @@ func calcBackoff(i int) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// wsClientError wraps an error originating on the client side of a WebSocket
+// proxy so HandleWS can log it separately from backend failures.
+type wsClientError struct {
+	err error
+}
+
+func (e *wsClientError) Error() string { return e.err.Error() }
+func (e *wsClientError) Unwrap() error { return e.err }
+
 type WSProxier struct {
 	backend               *Backend
 	clientConn            *websocket.Conn
@@ -1493,6 +1502,7 @@ type WSProxier struct {
 	readTimeout           time.Duration
 	writeTimeout          time.Duration
 	onClose               func()
+	closing               atomic.Bool
 	closeOnce             sync.Once
 	requestHandler        func(*RPCReq) bool
 	requestProcessor      func(context.Context, *RPCReq) *RPCRes
@@ -1521,12 +1531,33 @@ func (w *WSProxier) Proxy(ctx context.Context) error {
 	if w.maxConcurrentRequests > 0 {
 		w.requestSem = semaphore.NewWeighted(w.maxConcurrentRequests)
 	}
-	errC := make(chan error, 2)
+	errC := make(chan error, 1)
 	go w.clientPump(ctx, errC)
 	go w.backendPump(ctx, errC)
 	err := <-errC
 	w.close()
 	return err
+}
+
+// finish claims shutdown for the first pump or RPC writer to fail and reports
+// the initiating error. Only a received WebSocket close frame is forwarded to
+// the peer; transport and write errors tear down both connections without
+// sending a synthetic normal closure frame.
+func (w *WSProxier) finish(errC chan<- error, err error, fromClient bool, closePeer func(int, []byte) error) {
+	if !w.closing.CompareAndSwap(false, true) {
+		return
+	}
+	if closePeer != nil {
+		if ce, ok := err.(*websocket.CloseError); ok && ce.Code != websocket.CloseNoStatusReceived && ce.Code != websocket.CloseAbnormalClosure {
+			if writeErr := closePeer(websocket.CloseMessage, websocket.FormatCloseMessage(ce.Code, ce.Text)); writeErr != nil {
+				log.Debug("error forwarding close message", "err", writeErr)
+			}
+		}
+	}
+	if fromClient {
+		err = &wsClientError{err: err}
+	}
+	errC <- err
 }
 
 // metricMethodName bounds the method_name label cardinality for WS traffic by
@@ -1564,12 +1595,7 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 		// Block until we get a message.
 		msgType, msg, err := w.clientConn.ReadMessage()
 		if err != nil {
-			if err := w.writeBackendConn(websocket.CloseMessage, formatWSError(err)); err != nil {
-				log.Error("error writing backendConn message", "err", err)
-				errC <- err
-				return
-			}
-			errC <- err
+			w.finish(errC, err, true, w.writeBackendConn)
 			return
 		}
 
@@ -1582,9 +1608,8 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 		// Route control messages to the backend. These don't
 		// count towards the total RPC requests count.
 		if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
-			err := w.writeBackendConn(msgType, msg)
-			if err != nil {
-				errC <- err
+			if err := w.writeBackendConn(msgType, msg); err != nil {
+				w.finish(errC, err, false, nil)
 				return
 			}
 			continue
@@ -1626,9 +1651,8 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 			RecordRPCCall(BackendProxyd, metricLabel, statusCodeForRPCRes(errRes), RPCRequestSourceWS)
 
 			// Send error response to client
-			err = w.writeClientConn(msgType, msg)
-			if err != nil {
-				errC <- err
+			if err := w.writeClientConn(msgType, msg); err != nil {
+				w.finish(errC, err, true, nil)
 				return
 			}
 			continue
@@ -1639,9 +1663,8 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 			msg = mustMarshalJSON(NewRPCRes(req.ID, emptyArrayResponse))
 			RecordRPCForward(ctx, BackendProxyd, "eth_accounts", RPCRequestSourceWS)
 			RecordRPCCall(BackendProxyd, "eth_accounts", statusCodeOK, RPCRequestSourceWS)
-			err = w.writeClientConn(msgType, msg)
-			if err != nil {
-				errC <- err
+			if err := w.writeClientConn(msgType, msg); err != nil {
+				w.finish(errC, err, true, nil)
 				return
 			}
 			continue
@@ -1653,9 +1676,8 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 				msg = mustMarshalJSON(errRes)
 				RecordRPCError(ctx, BackendProxyd, req.Method, ErrTooManyRequests)
 				RecordRPCCall(BackendProxyd, w.metricMethodName(req.Method), statusCodeForRPCRes(errRes), RPCRequestSourceWS)
-				err = w.writeClientConn(msgType, msg)
-				if err != nil {
-					errC <- err
+				if err := w.writeClientConn(msgType, msg); err != nil {
+					w.finish(errC, err, true, nil)
 					return
 				}
 				continue
@@ -1679,9 +1701,8 @@ func (w *WSProxier) clientPump(ctx context.Context, errC chan error) {
 		// duplicate keys, while a backend may read only the exact "method" key,
 		// so the client's bytes can name one method to the whitelist above and
 		// another to the backend.
-		err = w.writeBackendConn(msgType, mustMarshalJSON(wsRelayReq(*req)))
-		if err != nil {
-			errC <- err
+		if err := w.writeBackendConn(msgType, mustMarshalJSON(wsRelayReq(*req))); err != nil {
+			w.finish(errC, err, false, nil)
 			return
 		}
 
@@ -1723,17 +1744,14 @@ func (w *WSProxier) processClientRPC(ctx context.Context, msgType int, req *RPCR
 		res = NewRPCErrorRes(req.ID, ErrInternal)
 	}
 	if err := w.writeClientConn(msgType, mustMarshalJSON(res)); err != nil {
-		log.Error(
+		log.Debug(
 			"error writing async WS RPC response",
 			"method", req.Method,
 			"auth", GetAuthCtx(ctx),
 			"req_id", GetReqID(ctx),
 			"err", err,
 		)
-		select {
-		case errC <- err:
-		default:
-		}
+		w.finish(errC, err, true, nil)
 	}
 }
 
@@ -1742,12 +1760,7 @@ func (w *WSProxier) backendPump(ctx context.Context, errC chan error) {
 		// Block until we get a message.
 		msgType, msg, err := w.backendConn.ReadMessage()
 		if err != nil {
-			if err := w.writeClientConn(websocket.CloseMessage, formatWSError(err)); err != nil {
-				log.Error("error writing clientConn message", "err", err)
-				errC <- err
-				return
-			}
-			errC <- err
+			w.finish(errC, err, false, w.writeClientConn)
 			return
 		}
 
@@ -1755,9 +1768,8 @@ func (w *WSProxier) backendPump(ctx context.Context, errC chan error) {
 
 		// Route control messages directly to the client.
 		if msgType != websocket.TextMessage && msgType != websocket.BinaryMessage {
-			err := w.writeClientConn(msgType, msg)
-			if err != nil {
-				errC <- err
+			if err := w.writeClientConn(msgType, msg); err != nil {
+				w.finish(errC, err, true, nil)
 				return
 			}
 			continue
@@ -1799,9 +1811,8 @@ func (w *WSProxier) backendPump(ctx context.Context, errC chan error) {
 			}
 		}
 
-		err = w.writeClientConn(msgType, msg)
-		if err != nil {
-			errC <- err
+		if err := w.writeClientConn(msgType, msg); err != nil {
+			w.finish(errC, err, true, nil)
 			return
 		}
 
@@ -1865,22 +1876,18 @@ func (w *WSProxier) writeClientConn(msgType int, msg []byte) error {
 	w.clientConnMu.Lock()
 	defer w.clientConnMu.Unlock()
 	if err := w.clientConn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
-		log.Error("ws client write timeout", "err", err)
 		return err
 	}
-	err := w.clientConn.WriteMessage(msgType, msg)
-	return err
+	return w.clientConn.WriteMessage(msgType, msg)
 }
 
 func (w *WSProxier) writeBackendConn(msgType int, msg []byte) error {
 	w.backendConnMu.Lock()
 	defer w.backendConnMu.Unlock()
 	if err := w.backendConn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
-		log.Error("ws backend write timeout", "err", err)
 		return err
 	}
-	err := w.backendConn.WriteMessage(msgType, msg)
-	return err
+	return w.backendConn.WriteMessage(msgType, msg)
 }
 
 func mustMarshalJSON(in interface{}) []byte {
@@ -1889,16 +1896,6 @@ func mustMarshalJSON(in interface{}) []byte {
 		panic(err)
 	}
 	return out
-}
-
-func formatWSError(err error) []byte {
-	m := websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err))
-	if e, ok := err.(*websocket.CloseError); ok {
-		if e.Code != websocket.CloseNoStatusReceived {
-			m = websocket.FormatCloseMessage(e.Code, e.Text)
-		}
-	}
-	return m
 }
 
 func sleepContext(ctx context.Context, duration time.Duration) {
