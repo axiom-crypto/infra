@@ -1,13 +1,18 @@
 package proxyd
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -265,4 +270,134 @@ func getHttpResponseCodeCount(statusCode string) float64 {
 		}
 	}
 	return 0
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestWSProxierDisconnectLogging(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	backendConns := make(chan *websocket.Conn, 8)
+	wsBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		backendConns <- conn
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer wsBackend.Close()
+
+	backend := NewBackend("test-backend", wsBackend.URL, "ws"+strings.TrimPrefix(wsBackend.URL, "http"), semaphore.NewWeighted(10))
+	group := &BackendGroup{Name: "test-group", Backends: []*Backend{backend}}
+	srv, err := NewServer(
+		map[string]*BackendGroup{"test-group": group}, group,
+		NewStringSetFromStrings([]string{"eth_subscribe"}), map[string]string{},
+		1024*1024, map[string]string{}, false, 5*time.Second, 10, false, &NoopRPCCache{},
+		RateLimitConfig{}, SenderRateLimitConfig{}, SenderRateLimitConfig{},
+		false, 0, 100, func(time.Duration, int, string) FrontendRateLimiter { return NoopFrontendRateLimiter },
+		InteropValidationConfig{}, NewFirstFilterStrategy(nil), false, nil,
+		TxValidationMiddlewareConfig{}, 10*time.Second, defaultMaxConcurrentWSRPCs,
+	)
+	require.NoError(t, err)
+
+	frontend := httptest.NewServer(http.HandlerFunc(srv.HandleWS))
+	defer frontend.Close()
+	frontendWSURL := "ws" + strings.TrimPrefix(frontend.URL, "http")
+
+	capture := func(t *testing.T) *syncBuffer {
+		var buf syncBuffer
+		prev := log.Root()
+		log.SetDefault(log.NewLogger(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		t.Cleanup(func() { log.SetDefault(prev) })
+		return &buf
+	}
+
+	t.Run("client abrupt disconnect logs info without errors", func(t *testing.T) {
+		logs := capture(t)
+		conn, _, err := websocket.DefaultDialer.Dial(frontendWSURL, nil) // nolint:bodyclose
+		require.NoError(t, err)
+		<-backendConns
+		require.NoError(t, conn.Close())
+
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), `"msg":"WS connection closed"`)
+		}, 5*time.Second, 10*time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		require.NotContains(t, logs.String(), `"level":"ERROR"`)
+		require.NotContains(t, logs.String(), `"level":"WARN"`)
+	})
+
+	t.Run("backend disconnect logs error and does not send normal close", func(t *testing.T) {
+		logs := capture(t)
+		conn, _, err := websocket.DefaultDialer.Dial(frontendWSURL, nil) // nolint:bodyclose
+		require.NoError(t, err)
+		defer conn.Close()
+		backendConn := <-backendConns
+		require.NoError(t, backendConn.Close())
+
+		_, _, readErr := conn.ReadMessage()
+		require.Error(t, readErr)
+		require.False(t, websocket.IsCloseError(readErr, websocket.CloseNormalClosure), "got normal close: %v", readErr)
+
+		require.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), `"level":"ERROR"`) &&
+				strings.Contains(logs.String(), `"msg":"error proxying websocket"`)
+		}, 5*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("backend write failure returns backend error without normal close", func(t *testing.T) {
+		serverConnCh := make(chan *websocket.Conn, 1)
+		pairSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if c, err := upgrader.Upgrade(w, r, nil); err == nil {
+				serverConnCh <- c
+			}
+		}))
+		defer pairSrv.Close()
+		wsURL := "ws" + strings.TrimPrefix(pairSrv.URL, "http")
+
+		clientPeer, _, err := websocket.DefaultDialer.Dial(wsURL, nil) // nolint:bodyclose
+		require.NoError(t, err)
+		defer clientPeer.Close()
+		proxierClientConn := <-serverConnCh
+
+		proxierBackendConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil) // nolint:bodyclose
+		require.NoError(t, err)
+		backendPeer := <-serverConnCh
+		defer backendPeer.Close()
+
+		proxier := NewWSProxier(backend, proxierClientConn, proxierBackendConn, NewStringSetFromStrings([]string{"eth_subscribe"}), nil)
+		_ = proxierBackendConn.Close()
+
+		errC := make(chan error, 1)
+		go proxier.clientPump(context.Background(), errC)
+		require.NoError(t, clientPeer.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)))
+
+		proxyErr := <-errC
+		proxier.close()
+		var clientErr *wsClientError
+		require.False(t, errors.As(proxyErr, &clientErr), "expected backend error, got: %v", proxyErr)
+
+		_, _, readErr := clientPeer.ReadMessage()
+		require.Error(t, readErr)
+		require.False(t, websocket.IsCloseError(readErr, websocket.CloseNormalClosure), "got normal close: %v", readErr)
+	})
 }
