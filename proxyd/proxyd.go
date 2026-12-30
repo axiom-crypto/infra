@@ -407,7 +407,13 @@ func Start(config *Config) (*Server, func(), error) {
 			maxBlockRange = bg.MaxBlockRange
 		}
 
+		if bg.MaxGetLogsBlocks > 0 && (len(backends) != 1 || bg.ConsensusAware ||
+			(bg.RoutingStrategy != "" && bg.RoutingStrategy != FallbackRoutingStrategy) ||
+			maxBlockRange > 0 || config.WSBackendGroup == bgName) {
+			return nil, nil, fmt.Errorf("max_get_logs_blocks requires a single HTTP backend without consensus or max_block_range in group %s", bgName)
+		}
 		backendGroups[bgName] = &BackendGroup{
+			maxGetLogsBlocks:       bg.MaxGetLogsBlocks,
 			Name:                   bgName,
 			Backends:               backends,
 			WeightedRouting:        bg.WeightedRouting,

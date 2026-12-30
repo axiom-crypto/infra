@@ -1123,6 +1123,7 @@ type BackendGroup struct {
 	routingStrategy        RoutingStrategy
 	multicallRPCErrorCheck bool
 	maxBlockRange          uint64
+	maxGetLogsBlocks       uint64
 }
 
 func (bg *BackendGroup) GetRoutingStrategy() RoutingStrategy {
@@ -1170,6 +1171,8 @@ func (bg *BackendGroup) ForwardWithSource(ctx context.Context, rpcReqs []*RPCReq
 	// We also rewrite block tags to enforce compliance with consensus
 	if bg.Consensus != nil {
 		rpcReqs, overriddenResponses = bg.OverwriteConsensusResponses(rpcReqs, overriddenResponses, rewrittenReqs)
+	} else if bg.maxGetLogsBlocks > 0 {
+		rpcReqs, overriddenResponses = bg.limitLogRanges(ctx, rpcReqs)
 	} else if bg.maxBlockRange > 0 {
 		rpcReqs, overriddenResponses = bg.OverwriteNonConsensusRequests(rpcReqs, overriddenResponses)
 	}

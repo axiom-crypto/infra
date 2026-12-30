@@ -238,6 +238,8 @@ type BackendGroupConfig struct {
 	// Will set Max Block Range for non-consensus eth_getLogs and eth_newFilter
 	// Will override consensus_max_block_range if consensus_max_block range is also set
 	MaxBlockRange uint64 `toml:"max_block_range"`
+	// Inclusive eth_getLogs limit for a single HTTP backend without consensus polling.
+	MaxGetLogsBlocks uint64 `toml:"max_get_logs_blocks"`
 
 	// consensus_cl_sync_threshold is the maximum number of L1 blocks a CL (op-node) backend
 	// may lag behind the network's head_l1 before it is considered out of sync and excluded
