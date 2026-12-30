@@ -9,44 +9,54 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
 
 func TestLogRangeBatch(t *testing.T) {
+	const hash = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		var req RPCReq
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Method != "eth_getHeaderByNumber" || string(req.Params) != `["latest"]` {
-			t.Errorf("unexpected tag lookup %q: %v", req.Method, err)
+		var body json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
 		}
-		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x2710"}}`)
+		if calls.Add(1) == 1 {
+			assert.JSONEq(t, `{"jsonrpc":"2.0","id":1,"method":"eth_getHeaderByNumber","params":["latest"]}`, string(body))
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"number":"0x2710"}}`)
+			return
+		}
+		assert.JSONEq(t, `[
+            {"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]},
+            {"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x2710","topics":[null]}]},
+            {"jsonrpc":"2.0","id":5,"method":"eth_getLogs","params":[{"blockHash":"`+hash+`"}]}
+        ]`, string(body))
+		fmt.Fprint(w, `[{"jsonrpc":"2.0","id":2,"result":"0x2710"},{"jsonrpc":"2.0","id":3,"result":[]},{"jsonrpc":"2.0","id":5,"result":[]}]`)
 	}))
 	defer srv.Close()
 	bg := BackendGroup{Backends: []*Backend{NewBackend("geth", srv.URL, "", semaphore.NewWeighted(1))}, maxGetLogsBlocks: 10000}
-	logReq := func(id, params string) *RPCReq {
-		return &RPCReq{Method: "eth_getLogs", ID: json.RawMessage(id), Params: json.RawMessage(params)}
-	}
-	head := &RPCReq{Method: "eth_blockNumber", ID: json.RawMessage("2")}
-	hash := logReq("5", `[{"blockHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`)
-	forward, rejected := bg.limitLogRanges(context.Background(), []*RPCReq{
-		logReq("1", `[{"fromBlock":"0x0","toBlock":"latest"}]`),
-		head,
-		logReq("3", `[{"fromBlock":"0x1","topics":[null]}]`),
-		logReq("4", `[{"fromBlock":"0x1","FROMBLOCK":"0x0","toBlock":"0x2710"}]`),
-		hash,
-	})
-	require.EqualValues(t, 1, calls.Load())
-	require.Len(t, forward, 3)
-	require.Same(t, head, forward[0])
-	require.JSONEq(t, `[{"fromBlock":"0x1","toBlock":"0x2710","topics":[null]}]`, string(forward[1].Params))
-	require.Same(t, hash, forward[2])
-	require.Len(t, rejected, 2)
-	for i, index := range []int{0, 3} {
-		require.Equal(t, index, rejected[i].index)
-		require.Equal(t, fmt.Sprint(index+1), string(rejected[i].res.ID))
-		require.EqualValues(t, -32602, rejected[i].res.Error.Code)
+	var batch []*RPCReq
+	require.NoError(t, json.Unmarshal([]byte(`[
+        {"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x0","toBlock":"latest"}]},
+        {"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]},
+        {"jsonrpc":"2.0","id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x1","topics":[null]}]},
+        {"jsonrpc":"2.0","id":4,"method":"eth_getLogs","params":[{"fromBlock":"0x1","FROMBLOCK":"0x0","toBlock":"0x2710"}]},
+        {"jsonrpc":"2.0","id":5,"method":"eth_getLogs","params":[{"blockHash":"`+hash+`"}]}
+    ]`), &batch))
+	responses, _, err := bg.Forward(context.Background(), batch, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, calls.Load())
+	require.Len(t, responses, len(batch))
+	for i, res := range responses {
+		require.Equal(t, batch[i].ID, res.ID)
+		if i == 0 || i == 3 {
+			require.NotNil(t, res.Error)
+			require.EqualValues(t, -32602, res.Error.Code)
+		} else {
+			require.Nil(t, res.Error)
+		}
 	}
 }
 
