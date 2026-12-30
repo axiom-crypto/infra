@@ -118,6 +118,9 @@ backends = ["infura"]
 
 [backend_groups.alchemy]
 backends = ["alchemy"]
+# Inclusive eth_getLogs limit for a single HTTP backend without consensus.
+# Omitted bounds mean latest. Use client-side pagination for longer ranges.
+# max_get_logs_blocks = 10000
 
 # If the authentication group below is in the config,
 # proxyd will only accept authenticated requests.
